@@ -11,6 +11,7 @@ use SprintLedger\Http\HttpException;
 use SprintLedger\Http\Request;
 use SprintLedger\Http\Response;
 use SprintLedger\Middleware\AuthMiddleware;
+use SprintLedger\Middleware\AuthRequestGuard;
 use SprintLedger\Services\AuthService;
 use SprintLedger\Services\AdminService;
 use SprintLedger\Services\PasswordResetRateLimiter;
@@ -22,6 +23,7 @@ use SprintLedger\Repositories\AdminRepository;
 require_once __DIR__ . '/../src/Http/Request.php';
 require_once __DIR__ . '/../src/Http/Response.php';
 require_once __DIR__ . '/../src/Http/HttpException.php';
+require_once __DIR__ . '/../src/Http/AuthCookie.php';
 require_once __DIR__ . '/../src/Database/ConnectionFactory.php';
 require_once __DIR__ . '/../src/Services/JwtService.php';
 require_once __DIR__ . '/../src/Services/AuthService.php';
@@ -32,6 +34,7 @@ require_once __DIR__ . '/../src/Repositories/TaskRepository.php';
 require_once __DIR__ . '/../src/Repositories/AdminRepository.php';
 require_once __DIR__ . '/../src/Services/TaskService.php';
 require_once __DIR__ . '/../src/Middleware/AuthMiddleware.php';
+require_once __DIR__ . '/../src/Middleware/AuthRequestGuard.php';
 require_once __DIR__ . '/../src/Controllers/AuthController.php';
 require_once __DIR__ . '/../src/Controllers/PasswordResetController.php';
 require_once __DIR__ . '/../src/Controllers/TaskController.php';
@@ -180,7 +183,7 @@ if (array_key_exists($request->path(), $authRoutes)) {
     try {
         $pdo = ConnectionFactory::fromEnvironment();
         $authService = AuthService::fromEnvironment($pdo);
-        $controller = new AuthController($authService);
+        $controller = new AuthController($authService, new AuthRequestGuard());
         $middleware = new AuthMiddleware($authService);
 
         $response = match ($request->path()) {
@@ -194,9 +197,26 @@ if (array_key_exists($request->path(), $authRoutes)) {
     } catch (HttpException $exception) {
         Response::json(['error' => $exception->getMessage()], $exception->statusCode)->send();
     } catch (Throwable $exception) {
-        // The server log gets only type/code. Client responses never contain internals.
+        // Log only exception location and PDO numeric diagnostics, never messages or SQL data.
+        $pdoDiagnostics = '';
+        if ($exception instanceof PDOException) {
+            $errorInfo = $exception->errorInfo ?? null;
+            $rawSqlState = is_array($errorInfo) ? ($errorInfo[0] ?? null) : null;
+            $rawDriverCode = is_array($errorInfo) ? ($errorInfo[1] ?? null) : null;
+            $sqlState = is_string($rawSqlState) && preg_match('/^[A-Z0-9]{5}$/D', $rawSqlState) === 1
+                ? $rawSqlState
+                : 'unknown';
+            $driverCode = (is_int($rawDriverCode) || (is_string($rawDriverCode) && ctype_digit($rawDriverCode)))
+                ? (string) $rawDriverCode
+                : 'unknown';
+            $pdoDiagnostics = '; sqlstate=' . $sqlState . '; driver_code=' . $driverCode;
+        }
+
         error_log('[SprintLedger auth] request failed; exception=' . get_class($exception)
-            . '; code=' . (string) $exception->getCode());
+            . '; code=' . (string) $exception->getCode()
+            . '; source=' . basename($exception->getFile())
+            . '; line=' . $exception->getLine()
+            . $pdoDiagnostics);
         Response::json(['error' => 'Authentication service temporarily unavailable.'], 503)->send();
     }
 

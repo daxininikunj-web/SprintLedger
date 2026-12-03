@@ -65,6 +65,17 @@ final class Request
         return is_string($value) ? $value : null;
     }
 
+    /** Read one cookie value without accepting array-shaped cookie input. */
+    public function cookie(string $name): ?string
+    {
+        if (!preg_match('/^[A-Za-z0-9_-]+$/D', $name)) {
+            return null;
+        }
+
+        $value = $_COOKIE[$name] ?? null;
+        return is_string($value) && $value !== '' ? $value : null;
+    }
+
     /** Parse a JSON object once and reject malformed or non-object request bodies. */
     public function json(): array
     {

@@ -6,11 +6,20 @@ import type { AuthSession } from '../types';
 interface AuthScreenProps {
   onAuthenticated: (session: AuthSession) => void;
   onForgotPassword: () => void;
+  notice?: string | null;
+  onRetryLogout?: () => void;
+  retryingLogout?: boolean;
 }
 
 type AuthTab = 'login' | 'register';
 
-export function AuthScreen({ onAuthenticated, onForgotPassword }: AuthScreenProps) {
+export function AuthScreen({
+  onAuthenticated,
+  onForgotPassword,
+  notice,
+  onRetryLogout,
+  retryingLogout = false,
+}: AuthScreenProps) {
   const [tab, setTab] = useState<AuthTab>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -163,6 +172,17 @@ export function AuthScreen({ onAuthenticated, onForgotPassword }: AuthScreenProp
                 </p>
               </div>
 
+              {notice && (
+                <div role="alert" className="mt-4 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 p-3 text-sm text-amber-800 dark:text-amber-300">
+                  <p>{notice}</p>
+                  {onRetryLogout && (
+                    <button type="button" onClick={onRetryLogout} disabled={retryingLogout} className="mt-2 underline disabled:opacity-60">
+                      {retryingLogout ? 'Retrying sign out...' : 'Retry sign out'}
+                    </button>
+                  )}
+                </div>
+              )}
+
               {error && (
                 <div
                   role="alert"
@@ -265,8 +285,8 @@ export function AuthScreen({ onAuthenticated, onForgotPassword }: AuthScreenProp
               </form>
 
               <div className="mt-6 pt-5 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                Tokens remain strictly in memory with 15-minute access expiry and automatic refresh
-                rotation.
+                Access tokens stay in memory. A protected HttpOnly refresh cookie restores your
+                session after a reload.
               </div>
         </div>
       </div>

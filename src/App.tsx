@@ -8,7 +8,7 @@ import {
   Shield,
   Sun,
 } from 'lucide-react';
-import { api, bindSessionAccessor } from './api/client';
+import { ApiError, api, bindSessionAccessor, restoreSession } from './api/client';
 import { AdminPanel } from './components/AdminPanel';
 import { AuthScreen } from './components/AuthScreen';
 import { ForgotPasswordPage, ResetPasswordPage } from './components/PasswordRecovery';
@@ -28,6 +28,12 @@ export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [publicView, setPublicView] = useState<PublicView>(publicViewFromLocation);
   const sessionRef = useRef<AuthSession | null>(null);
+  const [authStatus, setAuthStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [authStartupError, setAuthStartupError] = useState<string | null>(null);
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
+  const [logoutNotice, setLogoutNotice] = useState<string | null>(null);
+  const [retryingLogout, setRetryingLogout] = useState(false);
+  const [logoutRetryable, setLogoutRetryable] = useState(false);
 
   const [activeView, setActiveView] = useState<ActiveView>('tasks');
   const [openCreateSignal, setOpenCreateSignal] = useState<number>(0);
@@ -42,9 +48,38 @@ export default function App() {
       onSessionUpdated: (next) => {
         sessionRef.current = next;
         setSession(next);
+        if (next) {
+          setActiveView(next.user.role === 'admin' ? 'admin' : 'tasks');
+        }
       },
     });
   }, []);
+
+  useEffect(() => {
+    if (publicView !== 'auth') return;
+
+    let cancelled = false;
+    setAuthStatus('loading');
+    setAuthStartupError(null);
+    restoreSession()
+      .then((restored) => {
+        if (cancelled) return;
+        setSession(restored);
+        if (restored) {
+          setActiveView(restored.user.role === 'admin' ? 'admin' : 'tasks');
+        }
+        setAuthStatus('ready');
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAuthStartupError('We could not verify your saved session. Check your connection and retry.');
+        setAuthStatus('error');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [publicView, restoreAttempt]);
 
   useEffect(() => {
     const handlePopState = () => setPublicView(publicViewFromLocation());
@@ -68,42 +103,82 @@ export default function App() {
   }, [darkMode]);
 
   const handleLogout = async () => {
-    const token = session?.refreshToken;
     setSession(null);
     setActiveView('tasks');
-    if (token) {
-      try {
-        await api.logout(token);
-      } catch {
-        // Ignore network errors on logout
+    setLogoutNotice(null);
+    setLogoutRetryable(false);
+    try {
+      const result = await api.logout();
+      if (!result.revoked) {
+        setLogoutNotice('This device was signed out locally, but the server could not confirm refresh-session revocation.');
       }
+    } catch {
+      setLogoutRetryable(true);
+      setLogoutNotice('This device was signed out locally, but the server could not confirm refresh-session revocation. Retry sign out when the connection is available.');
+    }
+  };
+
+  const retryLogout = async () => {
+    setRetryingLogout(true);
+    try {
+      const result = await api.logout();
+      setLogoutNotice(result.revoked
+        ? null
+        : 'The server still could not confirm refresh-session revocation.');
+      setLogoutRetryable(false);
+    } catch {
+      setLogoutRetryable(true);
+      setLogoutNotice('The server still could not confirm refresh-session revocation. Try again when the connection is available.');
+    } finally {
+      setRetryingLogout(false);
     }
   };
 
   const handleManualRefresh = async () => {
-    if (!session?.refreshToken) return;
     setRefreshingToken(true);
     try {
-      const next = await api.manualRefresh(session.refreshToken);
+      const next = await api.manualRefresh();
       setSession(next);
-    } catch {
-      setSession(null);
+      setActiveView(next.user.role === 'admin' ? 'admin' : 'tasks');
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        setSession(null);
+      } else {
+        setAuthStartupError('Session renewal could not reach the server. Your current view is still available; retry when connected.');
+      }
     } finally {
       setRefreshingToken(false);
     }
   };
 
+  if (publicView === 'forgot-password') {
+    return <ForgotPasswordPage onBackToSignIn={() => navigatePublic('auth')} />;
+  }
+  if (publicView === 'reset-password') {
+    return <ResetPasswordPage onBackToSignIn={() => navigatePublic('auth')} />;
+  }
+
+  if (authStatus === 'loading') {
+    return <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-sm text-slate-600 dark:text-slate-400" role="status">Restoring your session...</div>;
+  }
+  if (authStatus === 'error') {
+    return <div className="min-h-screen flex flex-col items-center justify-center gap-4 bg-slate-50 dark:bg-slate-950 px-4 text-center">
+      <p role="alert" className="text-sm text-red-700 dark:text-red-300">{authStartupError}</p>
+      <button type="button" onClick={() => setRestoreAttempt((attempt) => attempt + 1)} className="text-sm font-medium text-blue-700 dark:text-blue-400">Retry session check</button>
+      <button type="button" onClick={() => { setAuthStatus('ready'); setAuthStartupError(null); }} className="text-sm underline text-slate-600 dark:text-slate-400">Continue to sign in</button>
+    </div>;
+  }
+
   if (!session) {
-    if (publicView === 'forgot-password') {
-      return <ForgotPasswordPage onBackToSignIn={() => navigatePublic('auth')} />;
-    }
-    if (publicView === 'reset-password') {
-      return <ResetPasswordPage onBackToSignIn={() => navigatePublic('auth')} />;
-    }
     return <AuthScreen
+      notice={logoutNotice}
+      retryingLogout={retryingLogout}
+      onRetryLogout={logoutRetryable ? retryLogout : undefined}
       onAuthenticated={(newSession) => {
         setSession(newSession);
-        setActiveView('tasks');
+        setActiveView(newSession.user.role === 'admin' ? 'admin' : 'tasks');
+        setLogoutNotice(null);
+        setLogoutRetryable(false);
       }}
       onForgotPassword={() => navigatePublic('forgot-password')}
     />;
@@ -254,6 +329,7 @@ export default function App() {
 
         {/* Main Content Viewport */}
         <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-6">
+          {authStartupError && <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">{authStartupError}</div>}
           {/* Mobile / Tablet compact navigation & account strip */}
           <div className="lg:hidden flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
             <div className="flex md:hidden flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">

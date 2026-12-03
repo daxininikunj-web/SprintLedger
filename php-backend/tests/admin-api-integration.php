@@ -46,7 +46,15 @@ function adminApiRequest(string $baseUrl, string $method, string $path, ?array $
         throw new RuntimeException('Could not initialize the local HTTP test client.');
     }
 
-    $headers = ['Accept: application/json'];
+    $origin = getenv('APP_URL') ?: '';
+    if ($origin === '') {
+        throw new RuntimeException('APP_URL is required for same-origin integration requests.');
+    }
+    $headers = [
+        'Accept: application/json',
+        'Origin: ' . $origin,
+        'X-SprintLedger-CSRF: 1',
+    ];
     if ($body !== null) {
         $headers[] = 'Content-Type: application/json';
     }

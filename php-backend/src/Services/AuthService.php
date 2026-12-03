@@ -83,8 +83,8 @@ final class AuthService
         try {
             // FOR UPDATE ensures two requests cannot successfully rotate one token.
             $statement = $this->pdo->prepare(
-                'SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked_at,
-                        u.name, u.email, r.name AS role
+                'SELECT rt.id AS refresh_token_id, rt.user_id, rt.expires_at, rt.revoked_at,
+                        u.id AS id, u.name, u.email, r.name AS role
                  FROM refresh_tokens rt
                  INNER JOIN users u ON u.id = rt.user_id
                  INNER JOIN roles r ON r.id = u.role_id
@@ -93,16 +93,30 @@ final class AuthService
             $statement->execute(['token_hash' => $tokenHash]);
             $row = $statement->fetch();
 
-            if (!is_array($row) || $row['revoked_at'] !== null
-                || strtotime((string) $row['expires_at'] . ' UTC') <= time()
-            ) {
+            if (!is_array($row)) {
+                throw new HttpException(401, 'Refresh token is invalid or expired. Please sign in again.');
+            }
+
+            if ($row['revoked_at'] !== null) {
+                // A revoked token is a replay signal. Invalidate every active
+                // refresh token for this account before rejecting the replay.
+                $revokeAll = $this->pdo->prepare(
+                    'UPDATE refresh_tokens SET revoked_at = UTC_TIMESTAMP()
+                     WHERE user_id = :user_id AND revoked_at IS NULL'
+                );
+                $revokeAll->execute(['user_id' => $row['user_id']]);
+                $this->pdo->commit();
+                throw new HttpException(401, 'Refresh token is invalid or expired. Please sign in again.');
+            }
+
+            if (strtotime((string) $row['expires_at'] . ' UTC') <= time()) {
                 throw new HttpException(401, 'Refresh token is invalid or expired. Please sign in again.');
             }
 
             $revoke = $this->pdo->prepare(
-                'UPDATE refresh_tokens SET revoked_at = UTC_TIMESTAMP() WHERE id = :id AND revoked_at IS NULL'
+                'UPDATE refresh_tokens SET revoked_at = UTC_TIMESTAMP() WHERE id = :refresh_token_id AND revoked_at IS NULL'
             );
-            $revoke->execute(['id' => $row['id']]);
+            $revoke->execute(['refresh_token_id' => $row['refresh_token_id']]);
             if ($revoke->rowCount() !== 1) {
                 throw new HttpException(401, 'Refresh token is invalid or expired. Please sign in again.');
             }
@@ -116,17 +130,40 @@ final class AuthService
         }
     }
 
-    public function logout(?string $rawToken): void
+    public function logout(?string $rawToken): bool
     {
         if ($rawToken === null || trim($rawToken) === '') {
-            return;
+            return false;
         }
 
-        $statement = $this->pdo->prepare(
-            'UPDATE refresh_tokens SET revoked_at = UTC_TIMESTAMP()
-             WHERE token_hash = :token_hash AND revoked_at IS NULL'
-        );
-        $statement->execute(['token_hash' => hash('sha256', trim($rawToken))]);
+        $this->pdo->beginTransaction();
+        try {
+            $statement = $this->pdo->prepare(
+                'SELECT id, revoked_at FROM refresh_tokens WHERE token_hash = :token_hash FOR UPDATE'
+            );
+            $statement->execute(['token_hash' => hash('sha256', trim($rawToken))]);
+            $row = $statement->fetch();
+            if (!is_array($row)) {
+                $this->pdo->commit();
+                return false;
+            }
+
+            if ($row['revoked_at'] === null) {
+                $revoke = $this->pdo->prepare(
+                    'UPDATE refresh_tokens SET revoked_at = UTC_TIMESTAMP() WHERE id = :id AND revoked_at IS NULL'
+                );
+                $revoke->execute(['id' => $row['id']]);
+                if ($revoke->rowCount() !== 1) {
+                    throw new HttpException(401, 'Refresh token is invalid or expired. Please sign in again.');
+                }
+            }
+
+            $this->pdo->commit();
+            return true;
+        } catch (\Throwable $exception) {
+            $this->rollBackIfNeeded();
+            throw $exception;
+        }
     }
 
     /** Validate the signature, then reload the user's current role from MySQL. */
@@ -199,7 +236,7 @@ final class AuthService
     {
         $access = $this->jwt->issue($user);
         $refreshToken = bin2hex(random_bytes(32));
-        $expiresAt = gmdate('Y-m-d H:i:s', time() + self::REFRESH_TTL_DAYS * 86400);
+        $refreshExpiresAt = gmdate('Y-m-d H:i:s', time() + self::REFRESH_TTL_DAYS * 86400);
         $statement = $this->pdo->prepare(
             'INSERT INTO refresh_tokens (user_id, token_hash, expires_at)
              VALUES (:user_id, :token_hash, :expires_at)'
@@ -207,7 +244,7 @@ final class AuthService
         $statement->execute([
             'user_id' => $user['id'],
             'token_hash' => hash('sha256', $refreshToken),
-            'expires_at' => $expiresAt,
+            'expires_at' => $refreshExpiresAt,
         ]);
 
         return [
@@ -216,6 +253,7 @@ final class AuthService
             'expiresIn' => $access['expiresIn'],
             'expiresAt' => $access['expiresAt'],
             'refreshToken' => $refreshToken,
+            'refreshTokenExpiresAt' => $refreshExpiresAt,
         ];
     }
 

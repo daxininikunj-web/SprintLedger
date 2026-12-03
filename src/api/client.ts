@@ -2,6 +2,7 @@ import type {
   AdminUserSummary,
   AuditLogEntry,
   AuthSession,
+  AuthUser,
   Task,
   TaskPriority,
   TasksResponse,
@@ -21,7 +22,10 @@ type SessionAccessor = {
   onSessionUpdated: (next: AuthSession | null) => void;
 };
 
+type AuthSessionResponse = Omit<AuthSession, 'user'> & { user?: AuthUser };
+
 let sessionAccessor: SessionAccessor | null = null;
+let refreshInFlight: Promise<AuthSession> | null = null;
 
 export function bindSessionAccessor(accessor: SessionAccessor): void {
   sessionAccessor = accessor;
@@ -36,19 +40,68 @@ async function parseErrorMessage(res: Response): Promise<string> {
   }
 }
 
-async function refreshSession(current: AuthSession): Promise<AuthSession | null> {
-  try {
-    const res = await fetch('/api/auth/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refreshToken: current.refreshToken }),
+async function currentUser(accessToken: string): Promise<AuthUser> {
+  const res = await fetch('/api/auth/me', {
+    method: 'GET',
+    credentials: 'same-origin',
+    headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new ApiError(await parseErrorMessage(res), res.status);
+  }
+  const data = (await res.json()) as { user: AuthUser };
+  return data.user;
+}
+
+async function finishSession(data: AuthSessionResponse): Promise<AuthSession> {
+  const user = await currentUser(data.accessToken);
+  return {
+    user,
+    accessToken: data.accessToken,
+    expiresIn: data.expiresIn,
+    expiresAt: data.expiresAt,
+  };
+}
+
+async function performRefresh(): Promise<AuthSession> {
+  const res = await fetch('/api/auth/refresh', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'X-SprintLedger-CSRF': '1',
+    },
+  });
+  if (!res.ok) {
+    throw new ApiError(await parseErrorMessage(res), res.status);
+  }
+
+  const data = (await res.json()) as AuthSessionResponse;
+  const session = await finishSession(data);
+  sessionAccessor?.onSessionUpdated(session);
+  return session;
+}
+
+/** All callers share one rotation so simultaneous 401 responses cannot race. */
+function refreshSession(): Promise<AuthSession> {
+  if (!refreshInFlight) {
+    refreshInFlight = performRefresh().finally(() => {
+      refreshInFlight = null;
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as AuthSession;
-    sessionAccessor?.onSessionUpdated(data);
-    return data;
-  } catch {
-    return null;
+  }
+  return refreshInFlight;
+}
+
+export async function restoreSession(): Promise<AuthSession | null> {
+  try {
+    return await refreshSession();
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      sessionAccessor?.onSessionUpdated(null);
+      return null;
+    }
+    throw error;
   }
 }
 
@@ -62,14 +115,20 @@ async function request<T>(path: string, options: RequestInit = {}, retryOnAuth =
     headers.set('Authorization', `Bearer ${session.accessToken}`);
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, { ...options, credentials: 'same-origin', headers });
 
-  if (res.status === 401 && retryOnAuth && session?.refreshToken) {
-    const refreshed = await refreshSession(session);
-    if (refreshed) {
+  if (res.status === 401 && retryOnAuth && session !== null) {
+    try {
+      await refreshSession();
       return request<T>(path, options, false);
+    } catch (error) {
+      // A definitive 401 means the refresh cookie is unusable. Network and
+      // server errors remain recoverable and must not erase the current UI state.
+      if (error instanceof ApiError && error.status === 401) {
+        sessionAccessor?.onSessionUpdated(null);
+      }
+      throw error;
     }
-    sessionAccessor?.onSessionUpdated(null);
   }
 
   if (!res.ok) {
@@ -79,21 +138,38 @@ async function request<T>(path: string, options: RequestInit = {}, retryOnAuth =
   return (await res.json()) as T;
 }
 
+async function authenticate(path: string, payload: Record<string, string>): Promise<AuthSession> {
+  const data = await request<AuthSessionResponse>(path, {
+    method: 'POST',
+    headers: { 'X-SprintLedger-CSRF': '1' },
+    body: JSON.stringify(payload),
+  }, false);
+  return finishSession(data);
+}
+
 export const api = {
   register(payload: { name: string; email: string; password: string }): Promise<AuthSession> {
-    return request('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }, false);
+    return authenticate('/api/auth/register', payload);
   },
 
   login(payload: { email: string; password: string }): Promise<AuthSession> {
-    return request('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }, false);
+    return authenticate('/api/auth/login', payload);
   },
 
-  logout(refreshToken: string): Promise<{ ok: boolean }> {
-    return request('/api/auth/logout', { method: 'POST', body: JSON.stringify({ refreshToken }) }, false);
+  async logout(): Promise<{ ok: boolean; revoked: boolean }> {
+    const res = await fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'X-SprintLedger-CSRF': '1' },
+    });
+    if (!res.ok) {
+      throw new ApiError(await parseErrorMessage(res), res.status);
+    }
+    return (await res.json()) as { ok: boolean; revoked: boolean };
   },
 
-  manualRefresh(refreshToken: string): Promise<AuthSession> {
-    return request('/api/auth/refresh', { method: 'POST', body: JSON.stringify({ refreshToken }) }, false);
+  manualRefresh(): Promise<AuthSession> {
+    return refreshSession();
   },
 
   requestPasswordReset(email: string): Promise<{ ok: boolean; message: string }> {
@@ -177,5 +253,4 @@ export const api = {
   listAuditLogs(): Promise<{ logs: AuditLogEntry[] }> {
     return request('/api/admin/audit-logs');
   },
-
 };

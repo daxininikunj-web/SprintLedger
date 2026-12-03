@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SprintLedger\Controllers;
 
 use SprintLedger\Http\HttpException;
+use SprintLedger\Http\AuthCookie;
 use SprintLedger\Http\Request;
 use SprintLedger\Http\Response;
 use SprintLedger\Services\PasswordResetService;
@@ -40,7 +41,11 @@ final class PasswordResetController
         if ($token === '') {
             throw new HttpException(410, 'Reset link is invalid or expired.');
         }
-        return Response::json($this->service->confirm($token, $password, $this->clientIp()));
+        return Response::json(
+            $this->service->confirm($token, $password, $this->clientIp()),
+            200,
+            ['Set-Cookie' => AuthCookie::clear()]
+        );
     }
 
     private function clientIp(): string

@@ -8,6 +8,7 @@
     "start": "vite --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview",
+    "test": "tsx --test src/api/client.test.ts src/taskDashboardFilters.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

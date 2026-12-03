@@ -8,8 +8,9 @@ frontend; a framework-free PHP REST API; and MySQL 8 for persistent data.
 
 - Register and sign in through one shared authentication screen. Public
   registration always creates a contributor account.
-- Short-lived JWT access tokens and rotating refresh tokens. Passwords are
-  stored as password hashes, and refresh-token records store hashes.
+- 15-minute JWT access tokens kept in React memory and seven-day rotating
+  refresh tokens kept only in a host-only HttpOnly cookie. MySQL stores only
+  refresh-token hashes; passwords use one-way password hashes.
 - Create, view, update, assign, and delete tasks. Tasks include a title,
   description, status, priority, due date, and owner.
 - Search tasks and filter by status, priority, owner (admins), and overdue
@@ -28,7 +29,8 @@ frontend; a framework-free PHP REST API; and MySQL 8 for persistent data.
 
 Vite serves the React frontend at `http://127.0.0.1:5173` and proxies `/api`
 requests to the PHP API at `http://127.0.0.1:8091`. PHP connects to MySQL 8
-through PDO and prepared statements.
+through PDO and prepared statements. The browser stays on Vite's origin, so
+auth cookies are issued for that host and sent through the same-origin proxy.
 
 The old Express/SQLite files (`server.ts`, `server/`) and `docker/` directory
 are retained as inactive legacy/reference material. They are not required to
@@ -121,6 +123,12 @@ $env:MAIL_FROM_NAME = 'SprintLedger Workspace'
 $env:MAIL_LOCAL_OUTBOX = Join-Path $env:LOCALAPPDATA 'SprintLedger\MailOutbox'
 ```
 
+`APP_URL` is the exact browser-facing origin. Authentication requests must
+send that `Origin` plus the app's CSRF header. Plain HTTP cookies are allowed
+only when `APP_ENV` explicitly marks development/testing and `APP_URL` is a
+loopback origin. The refresh cookie is HttpOnly, host-only, SameSite=Lax, and
+scoped to `/api/auth`; production always requires HTTPS and a Secure cookie.
+
 The password and generated secrets are assigned to the current process
 environment and are not printed by these commands. Keep the PowerShell window
 open while using the PHP process. Set the same DB and JWT configuration in the
@@ -139,7 +147,7 @@ user, SYSTEM, and local administrators, and requires a path under
 The local outbox contains reset links. Treat its `.eml` files as sensitive and
 do not copy them into the repository or serve them from the web root.
 
-For production email, configure `APP_ENV=production`, set `APP_URL` to an
+For production, configure `APP_ENV=production`, set `APP_URL` to the exact
 HTTPS frontend origin, choose `MAIL_TRANSPORT=postmark`, and set a valid
 `POSTMARK_SERVER_TOKEN` only in the PHP server environment. The application
 rejects insecure production reset-link origins. Email delivery is not
@@ -204,7 +212,10 @@ runner also requires the same `JWT_SECRET` as the server. Do not use
 
 The URL override variables are `AUTH_TEST_BASE_URL`, `TASK_TEST_BASE_URL`,
 `RESET_TEST_BASE_URL`, and `ADMIN_API_TEST_BASE_URL`; each suite restricts the
-target to its approved loopback URL on port 8092.
+target to its approved loopback URL on port 8092. HTTP suites that exercise
+registration, login, refresh, or logout also require `APP_URL` in the test
+runner to match the PHP server's expected frontend origin; tests send that
+origin and the required CSRF header.
 
 Run the focused Admin API suite from the project root with:
 
@@ -216,6 +227,7 @@ Other suites can be run individually:
 
 ```powershell
 php.exe -c .\php.ini .\php-backend\tests\jwt-unit.php
+php.exe -c .\php.ini .\php-backend\tests\auth-cookie-unit.php
 php.exe -c .\php.ini .\php-backend\tests\auth-integration.php
 php.exe -c .\php.ini .\php-backend\tests\task-integration.php
 php.exe -c .\php.ini .\php-backend\tests\admin-provisioning-integration.php
@@ -226,14 +238,17 @@ Suite-specific requirements verified from the test scripts:
 
 - `jwt-unit.php` is a standalone CLI unit test; it does not connect to MySQL
   or require a running server.
+- `auth-cookie-unit.php` is a standalone CLI check of cookie flags, HTTPS
+  enforcement, and origin/CSRF guards; it does not connect to MySQL.
 - `auth-integration.php` requires cURL, a port-8092 server, an `_test` database,
-  and a configured `JWT_SECRET` in the runner matching the server's secret.
+  `APP_URL`, and a configured `JWT_SECRET` in the runner matching the server's
+  secret.
 - `task-integration.php` requires cURL, a port-8092 server, and an `_test`
-  database. If an admin already exists, `TASK_TEST_ADMIN_EMAIL` and
+  database plus `APP_URL`. If an admin already exists, `TASK_TEST_ADMIN_EMAIL` and
   `TASK_TEST_ADMIN_PASSWORD` enable its admin-specific coverage; without those
   credentials, that portion can be skipped.
 - `admin-api-integration.php` requires cURL, a port-8092 server, a restricted
-  database account, and exactly `sprintledger_test`. Its stale-role check
+  database account, exactly `sprintledger_test`, and `APP_URL`. Its stale-role check
   temporarily updates the test fixture user's role; if MySQL denies that
   update, the check is reported as skipped.
 - `admin-provisioning-integration.php` connects to an `_test` database but
@@ -243,16 +258,18 @@ Suite-specific requirements verified from the test scripts:
   mail transport (`MAIL_TRANSPORT=local`), a prepared private outbox specified
   by `MAIL_LOCAL_OUTBOX`, and a configured `RESET_RATE_LIMIT_KEY`. Its PHP
   server also needs the local development `APP_ENV`, `APP_URL`, and sender
-  settings described above.
+  settings described above. Its runner also needs the same `APP_URL` so its
+  registration and login requests pass the origin checks.
 
 Test scripts clean up their own marked test records; do not interrupt a run
 before its cleanup completes.
 
 ## Current limitations
 
-- Authentication state is currently held in React memory. A full page reload
-  does not restore the signed-in session, and admins initially see the task
-  workspace before choosing the Team & Audit navigation item.
+- Refresh tokens are stored in a HttpOnly cookie; access tokens remain in
+  memory. Replaying a revoked refresh token revokes all active refresh tokens
+  for that account because this phase intentionally adds no token-family
+  schema field.
 - Local password-reset email is written to the private outbox, not delivered
   externally. Production delivery needs valid Postmark configuration.
 - AI drafting and suggestions are disabled/not implemented in the active PHP

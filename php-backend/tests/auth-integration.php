@@ -3,11 +3,13 @@
 declare(strict_types=1);
 
 use SprintLedger\Database\ConnectionFactory;
+use SprintLedger\Http\AuthCookie;
 use SprintLedger\Http\HttpException;
 use SprintLedger\Middleware\AuthMiddleware;
 use SprintLedger\Services\JwtService;
 
 require_once __DIR__ . '/../src/Http/HttpException.php';
+require_once __DIR__ . '/../src/Http/AuthCookie.php';
 require_once __DIR__ . '/../src/Database/ConnectionFactory.php';
 require_once __DIR__ . '/../src/Services/JwtService.php';
 require_once __DIR__ . '/../src/Services/AuthService.php';
@@ -81,9 +83,14 @@ function sendApiRequest(
     string $path,
     ?array $body = null,
     ?string $accessToken = null,
-    ?string $candidateKey = null
+    ?string $candidateKey = null,
+    ?string $cookieOverride = null,
+    bool $omitCookie = false,
+    ?string $originOverride = null,
+    bool $includeCsrfHeader = true,
+    bool $includeOriginHeader = true
 ): array {
-    global $testAccounts;
+    global $testAccounts, $refreshCookie, $lastRefreshCookieHeader;
 
     // Mark the candidate before network I/O so a timeout after a committed
     // request still leaves enough information for ownership-checked cleanup.
@@ -96,13 +103,35 @@ function sendApiRequest(
         throw new RuntimeException('Could not initialize the HTTP test client.');
     }
 
+    $origin = $originOverride ?? (getenv('APP_URL') ?: '');
+    if ($includeOriginHeader && $origin === '') {
+        throw new RuntimeException('APP_URL is required for same-origin integration requests.');
+    }
     $headers = ['Accept: application/json'];
+    if ($includeOriginHeader) {
+        $headers[] = 'Origin: ' . $origin;
+    }
+    if ($includeCsrfHeader) {
+        $headers[] = 'X-SprintLedger-CSRF: 1';
+    }
     if ($body !== null) {
         $headers[] = 'Content-Type: application/json';
     }
     if ($accessToken !== null) {
         $headers[] = 'Authorization: Bearer ' . $accessToken;
     }
+    $requestCookie = $cookieOverride ?? $refreshCookie;
+    if (!$omitCookie && is_string($requestCookie) && $requestCookie !== '') {
+        $headers[] = 'Cookie: ' . AuthCookie::NAME . '=' . $requestCookie;
+    }
+
+    $setCookieHeader = null;
+    curl_setopt($curl, CURLOPT_HEADERFUNCTION, static function ($handle, string $line) use (&$setCookieHeader): int {
+        if (stripos($line, 'Set-Cookie: ' . AuthCookie::NAME . '=') === 0) {
+            $setCookieHeader = trim(substr($line, strlen('Set-Cookie: ')));
+        }
+        return strlen($line);
+    });
 
     curl_setopt_array($curl, [
         CURLOPT_CUSTOMREQUEST => $method,
@@ -117,6 +146,12 @@ function sendApiRequest(
     $responseBody = curl_exec($curl);
     $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
     curl_close($curl);
+    if (is_string($setCookieHeader)) {
+        $lastRefreshCookieHeader = $setCookieHeader;
+        $cookiePair = explode(';', $setCookieHeader, 2)[0];
+        $cookieValue = substr($cookiePair, strlen(AuthCookie::NAME) + 1);
+        $refreshCookie = $cookieValue === '' ? null : $cookieValue;
+    }
     if (!is_string($responseBody)) {
         if ($candidateKey !== null) {
             $testAccounts[$candidateKey]['creationMayHaveSucceeded'] = true;
@@ -208,6 +243,13 @@ if (!in_array($baseUrl, $allowedBaseUrls, true)) {
     exit(1);
 }
 
+$testOrigin = getenv('APP_URL') ?: '';
+if ($testOrigin === '' || AuthCookie::normalizeOrigin($testOrigin) === null) {
+    reportResult('FAIL', 'frontend origin configuration', 'APP_URL must contain the expected frontend origin');
+    reportResult('PASS', 'cleanup', 'configuration validation stopped the run before database or HTTP access');
+    exit(1);
+}
+
 $jwtSecret = getenv('JWT_SECRET');
 if ($jwtSecret === false || strlen($jwtSecret) < 32 || str_contains($jwtSecret, 'replace_with')) {
     reportResult('FAIL', 'JWT_SECRET configuration', 'a configured secret of at least 32 bytes is required');
@@ -242,6 +284,8 @@ $skipped = 0;
 $failed = false;
 $cleanupPassed = false;
 $testAccounts = [];
+$refreshCookie = null;
+$lastRefreshCookieHeader = null;
 $pdo = null;
 $runStartedAt = null;
 $testId = null;
@@ -282,6 +326,28 @@ try {
     $passed++;
     reportResult('PASS', 'test account collision check', 'all candidate emails were absent before HTTP requests');
 
+    $password = bin2hex(random_bytes(16));
+    $candidateRegistration = [
+        'name' => $testAccounts['regular_user']['name'],
+        'email' => $testAccounts['regular_user']['email'],
+        'password' => $password,
+    ];
+    expectStatus('cross-origin registration rejected', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/register', $candidateRegistration, null, 'regular_user', null, false, 'http://evil.example'
+    ), 403);
+    expectStatus('registration without CSRF header rejected', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/register', $candidateRegistration, null, 'regular_user', null, false, null, false
+    ), 403);
+    expectStatus('registration without Origin rejected', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/register', $candidateRegistration, null, 'regular_user', null, false, null, true, false
+    ), 403);
+    expectStatus('refresh without cookie rejected', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/refresh', null, null, null, null, true
+    ), 401);
+    expectStatus('invalid refresh cookie rejected', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/refresh', null, null, null, bin2hex(random_bytes(32))
+    ), 401);
+
     expectStatus('public admin bootstrap status removed', sendApiRequest(
         $baseUrl, 'GET', '/api/auth/bootstrap-status'
     ), 404);
@@ -289,7 +355,6 @@ try {
         $baseUrl, 'POST', '/api/auth/setup-admin', ['name' => 'Visitor', 'email' => 'visitor@example.test', 'password' => 'not-a-real-password']
     ), 404);
 
-    $password = bin2hex(random_bytes(16));
     $register = sendApiRequest($baseUrl, 'POST', '/api/auth/register', [
         'name' => $testAccounts['regular_user']['name'],
         'email' => $testAccounts['regular_user']['email'],
@@ -300,12 +365,40 @@ try {
     expectCondition(
         'public registration assigns regular role',
         ($register[1]['user']['role'] ?? null) === 'user'
-            && isset($register[1]['accessToken'], $register[1]['refreshToken'], $register[1]['expiresAt']),
+            && isset($register[1]['accessToken'], $register[1]['expiresAt'])
+            && !array_key_exists('refreshToken', $register[1]),
         'registration response or role does not match the frontend contract'
+    );
+
+    $registrationCookie = $refreshCookie;
+    $cookieHeader = (string) $lastRefreshCookieHeader;
+    $expectedSecureCookie = str_starts_with(strtolower($testOrigin), 'https://');
+    expectCondition(
+        'registration sets a host-only HttpOnly refresh cookie with the expected flags',
+        is_string($registrationCookie)
+            && preg_match('/^' . preg_quote(AuthCookie::NAME, '/') . '=[a-f0-9]{64};/D', $cookieHeader) === 1
+            && stripos($cookieHeader, 'Path=' . AuthCookie::PATH) !== false
+            && stripos($cookieHeader, 'HttpOnly') !== false
+            && stripos($cookieHeader, 'SameSite=Lax') !== false
+            && stripos($cookieHeader, 'Domain=') === false
+            && (stripos($cookieHeader, 'Secure') !== false) === $expectedSecureCookie,
+        'refresh cookie flags did not match the configured origin'
     );
 
     $testUserId = (int) ($register[1]['user']['id'] ?? 0);
     $testAccounts['regular_user']['createdId'] = $testUserId > 0 ? $testUserId : null;
+    $expiredRefreshCookie = bin2hex(random_bytes(32));
+    $expiredRefresh = $pdo->prepare(
+        'INSERT INTO refresh_tokens (user_id, token_hash, expires_at)
+         VALUES (:user_id, :token_hash, DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 MINUTE))'
+    );
+    $expiredRefresh->execute([
+        'user_id' => $testUserId,
+        'token_hash' => hash('sha256', $expiredRefreshCookie),
+    ]);
+    expectStatus('expired refresh cookie rejected', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/refresh', null, null, null, $expiredRefreshCookie
+    ), 401);
     $storedUser = $pdo->prepare('SELECT password_hash FROM users WHERE email = :email AND name = :name');
     $storedUser->execute([
         'email' => $testAccounts['regular_user']['email'],
@@ -320,26 +413,69 @@ try {
     );
 
     $storedRefresh = $pdo->prepare(
-        'SELECT token_hash FROM refresh_tokens WHERE user_id = :user_id ORDER BY id DESC LIMIT 1'
+        'SELECT token_hash FROM refresh_tokens
+         WHERE user_id = :user_id AND token_hash = :token_hash'
     );
-    $storedRefresh->execute(['user_id' => $testUserId]);
+    $storedRefresh->execute([
+        'user_id' => $testUserId,
+        'token_hash' => hash('sha256', (string) $registrationCookie),
+    ]);
     $storedRefreshHash = $storedRefresh->fetchColumn();
     expectCondition(
         'refresh token stored as a SHA-256 hash',
-        is_string($storedRefreshHash)
-            && hash_equals(hash('sha256', $register[1]['refreshToken']), $storedRefreshHash)
-            && !hash_equals($register[1]['refreshToken'], $storedRefreshHash),
+        is_string($registrationCookie)
+            && is_string($storedRefreshHash)
+            && hash_equals(hash('sha256', $registrationCookie), $storedRefreshHash)
+            && !hash_equals($registrationCookie, $storedRefreshHash),
         'stored refresh token did not match the expected hash'
     );
+
+    $csrfCookie = $registrationCookie;
+    expectStatus('refresh without CSRF header rejected', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/refresh', null, null, null, $csrfCookie, false, null, false
+    ), 403);
+    expectStatus('refresh rejects an unapproved origin', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/refresh', null, null, null, $csrfCookie, false, 'http://evil.example'
+    ), 403);
 
     expectStatus('duplicate email rejected', sendApiRequest($baseUrl, 'POST', '/api/auth/register', [
         'name' => $testAccounts['regular_user']['name'],
         'email' => $testAccounts['regular_user']['email'],
         'password' => $password,
     ], null, 'regular_user'), 409);
-    expectStatus('successful login', sendApiRequest($baseUrl, 'POST', '/api/auth/login', [
+    expectStatus('cross-origin login rejected', sendApiRequest(
+        $baseUrl,
+        'POST',
+        '/api/auth/login',
+        ['email' => $testAccounts['regular_user']['email'], 'password' => $password],
+        null,
+        null,
+        null,
+        false,
+        'http://evil.example'
+    ), 403);
+    expectStatus('login without CSRF header rejected', sendApiRequest(
+        $baseUrl,
+        'POST',
+        '/api/auth/login',
+        ['email' => $testAccounts['regular_user']['email'], 'password' => $password],
+        null,
+        null,
+        null,
+        false,
+        null,
+        false
+    ), 403);
+    $login = sendApiRequest($baseUrl, 'POST', '/api/auth/login', [
         'email' => $testAccounts['regular_user']['email'], 'password' => $password,
-    ]), 200);
+    ]);
+    expectStatus('successful login', $login, 200);
+    $loginCookie = $refreshCookie;
+    expectCondition(
+        'login returns no refresh token in JSON',
+        !array_key_exists('refreshToken', $login[1]) && is_string($loginCookie),
+        'refresh credential appeared in JSON or its cookie was missing'
+    );
     expectStatus('incorrect password rejected', sendApiRequest($baseUrl, 'POST', '/api/auth/login', [
         'email' => $testAccounts['regular_user']['email'], 'password' => 'wrong-' . $password,
     ]), 401);
@@ -360,23 +496,72 @@ try {
     ), 401);
     expectStatus('unauthorized /me request rejected', sendApiRequest($baseUrl, 'GET', '/api/auth/me'), 401);
 
-    $rotated = sendApiRequest($baseUrl, 'POST', '/api/auth/refresh', [
-        'refreshToken' => $validSession['refreshToken'],
-    ]);
+    $rotated = sendApiRequest($baseUrl, 'POST', '/api/auth/refresh', null, null, null, $loginCookie);
     expectStatus('refresh token rotated', $rotated, 200);
+    $rotatedCookie = $refreshCookie;
     expectCondition(
-        'rotation returns a new refresh token',
-        isset($rotated[1]['refreshToken']) && $rotated[1]['refreshToken'] !== $validSession['refreshToken'],
-        'refresh token was not replaced'
+        'refresh rotates only the cookie and returns no token in JSON',
+        is_string($loginCookie)
+            && is_string($rotatedCookie)
+            && $rotatedCookie !== $loginCookie
+            && !array_key_exists('refreshToken', $rotated[1]),
+        'refresh cookie did not rotate or raw refresh token appeared in JSON'
+    );
+    $expireRevokedToken = $pdo->prepare(
+        'UPDATE refresh_tokens SET expires_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 MINUTE)
+         WHERE user_id = :user_id AND token_hash = :token_hash AND revoked_at IS NOT NULL'
+    );
+    $expireRevokedToken->execute([
+        'user_id' => $testUserId,
+        'token_hash' => hash('sha256', (string) $loginCookie),
+    ]);
+    expectCondition(
+        'revoked token replay fixture is present',
+        $expireRevokedToken->rowCount() === 1,
+        'the rotated token was not marked revoked before replay testing'
     );
     expectStatus('revoked refresh token reuse rejected', sendApiRequest(
-        $baseUrl, 'POST', '/api/auth/refresh', ['refreshToken' => $validSession['refreshToken']]
+        $baseUrl, 'POST', '/api/auth/refresh', null, null, null, $loginCookie
     ), 401);
-    expectStatus('successful logout', sendApiRequest(
-        $baseUrl, 'POST', '/api/auth/logout', ['refreshToken' => $rotated[1]['refreshToken']]
-    ), 200);
-    expectStatus('logged-out refresh token rejected', sendApiRequest(
-        $baseUrl, 'POST', '/api/auth/refresh', ['refreshToken' => $rotated[1]['refreshToken']]
+    expectStatus('replayed token revokes the replacement cookie', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/refresh', null, null, null, $rotatedCookie
+    ), 401);
+    $activeRefreshCount = $pdo->prepare(
+        'SELECT COUNT(*) FROM refresh_tokens WHERE user_id = :user_id AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP()'
+    );
+    $activeRefreshCount->execute(['user_id' => $testUserId]);
+    expectCondition(
+        'refresh-token replay revokes every active session for the user',
+        (int) $activeRefreshCount->fetchColumn() === 0,
+        'an active refresh session remained after replay detection'
+    );
+
+    // A separate fresh login verifies explicit logout while its cookie is active.
+    $logoutLogin = sendApiRequest($baseUrl, 'POST', '/api/auth/login', [
+        'email' => $testAccounts['regular_user']['email'], 'password' => $password,
+    ]);
+    expectStatus('fresh login for logout test', $logoutLogin, 200);
+    $logoutCookie = $refreshCookie;
+    expectStatus('logout without CSRF header rejected', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/logout', null, null, null, $logoutCookie, false, null, false
+    ), 403);
+    expectStatus('logout rejects an unapproved origin', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/logout', null, null, null, $logoutCookie, false, 'http://evil.example'
+    ), 403);
+    $logoutResponse = sendApiRequest($baseUrl, 'POST', '/api/auth/logout', null, null, null, $logoutCookie);
+    expectStatus('successful logout', $logoutResponse, 200);
+    expectCondition(
+        'logout confirms revocation and expires the refresh cookie',
+        ($logoutResponse[1]['revoked'] ?? false) === true
+            && is_string($lastRefreshCookieHeader)
+            && stripos($lastRefreshCookieHeader, 'Max-Age=0') !== false
+            && stripos($lastRefreshCookieHeader, 'Path=' . AuthCookie::PATH) !== false
+            && stripos($lastRefreshCookieHeader, 'HttpOnly') !== false
+            && stripos($lastRefreshCookieHeader, 'SameSite=Lax') !== false,
+        'logout did not confirm revocation or clear the cookie with matching attributes'
+    );
+    expectStatus('logged-out refresh cookie rejected', sendApiRequest(
+        $baseUrl, 'POST', '/api/auth/refresh', null, null, null, $logoutCookie
     ), 401);
 
     // This is a direct unit check of the reusable role guard. The requested

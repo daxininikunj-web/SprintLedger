@@ -3,8 +3,10 @@
 declare(strict_types=1);
 
 use SprintLedger\Database\ConnectionFactory;
+use SprintLedger\Http\AuthCookie;
 
 require_once __DIR__ . '/../src/Database/ConnectionFactory.php';
+require_once __DIR__ . '/../src/Http/AuthCookie.php';
 
 if (PHP_SAPI !== 'cli') {
     fwrite(STDERR, "FAIL: integration tests must run from the command line." . PHP_EOL);
@@ -17,22 +19,63 @@ function resetTestResult(string $state, string $label, string $detail = ''): voi
         . ($detail === '' ? '' : ' — ' . $detail) . PHP_EOL);
 }
 
-function resetApi(string $baseUrl, string $path, array $body): array
+function resetApi(
+    string $baseUrl,
+    string $path,
+    ?array $body = null,
+    ?string $cookieOverride = null,
+    bool $omitCookie = false,
+    ?string $originOverride = null,
+    bool $includeCsrfHeader = true
+): array
 {
+    global $refreshCookie, $lastRefreshCookieHeader;
+
     $handle = curl_init($baseUrl . $path);
     if ($handle === false) {
         throw new RuntimeException('Could not initialize local HTTP test client.');
     }
+    $origin = $originOverride ?? (getenv('APP_URL') ?: '');
+    if ($origin === '') {
+        throw new RuntimeException('APP_URL is required for same-origin integration requests.');
+    }
+    $headers = ['Accept: application/json', 'Origin: ' . $origin];
+    if ($includeCsrfHeader) {
+        $headers[] = 'X-SprintLedger-CSRF: 1';
+    }
+    if ($body !== null) {
+        $headers[] = 'Content-Type: application/json';
+    }
+    $requestCookie = $cookieOverride ?? $refreshCookie;
+    if (!$omitCookie && is_string($requestCookie) && $requestCookie !== '') {
+        $headers[] = 'Cookie: ' . AuthCookie::NAME . '=' . $requestCookie;
+    }
+
+    $setCookieHeader = null;
+    curl_setopt($handle, CURLOPT_HEADERFUNCTION, static function ($curl, string $line) use (&$setCookieHeader): int {
+        if (stripos($line, 'Set-Cookie: ' . AuthCookie::NAME . '=') === 0) {
+            $setCookieHeader = trim(substr($line, strlen('Set-Cookie: ')));
+        }
+        return strlen($line);
+    });
     curl_setopt_array($handle, [
         CURLOPT_POST => true,
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_HTTPHEADER => ['Accept: application/json', 'Content-Type: application/json'],
-        CURLOPT_POSTFIELDS => json_encode($body, JSON_THROW_ON_ERROR),
+        CURLOPT_HTTPHEADER => $headers,
         CURLOPT_TIMEOUT => 15,
     ]);
+    if ($body !== null) {
+        curl_setopt($handle, CURLOPT_POSTFIELDS, json_encode($body, JSON_THROW_ON_ERROR));
+    }
     $raw = curl_exec($handle);
     $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
     curl_close($handle);
+    if (is_string($setCookieHeader)) {
+        $lastRefreshCookieHeader = $setCookieHeader;
+        $cookiePair = explode(';', $setCookieHeader, 2)[0];
+        $cookieValue = substr($cookiePair, strlen(AuthCookie::NAME) + 1);
+        $refreshCookie = $cookieValue === '' ? null : $cookieValue;
+    }
     if (!is_string($raw)) {
         throw new RuntimeException('The local API request failed or timed out.');
     }
@@ -98,6 +141,11 @@ if (!in_array($baseUrl, $allowedUrls, true)) {
     resetTestResult('FAIL', 'local target URL validation', 'only the approved loopback URLs are allowed');
     exit(1);
 }
+$testOrigin = getenv('APP_URL') ?: '';
+if ($testOrigin === '' || AuthCookie::normalizeOrigin($testOrigin) === null) {
+    resetTestResult('FAIL', 'frontend origin configuration', 'APP_URL must contain the expected frontend origin');
+    exit(1);
+}
 $testDatabaseName = getenv('DB_NAME') ?: '';
 if (!str_ends_with(strtolower($testDatabaseName), '_test')) {
     resetTestResult('FAIL', 'isolated database guard', 'DB_NAME must be a disposable database ending in _test');
@@ -119,6 +167,8 @@ $name = null;
 $userId = null;
 $runStartedAt = null;
 $newMessages = [];
+$refreshCookie = null;
+$lastRefreshCookieHeader = null;
 $beforeMessages = glob(rtrim($outbox, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . '*.eml') ?: [];
 $ipRateBaseline = [];
 $ipRateHash = hash_hmac('sha256', '127.0.0.1', $rateKey);
@@ -153,9 +203,12 @@ try {
         'email' => $email,
         'password' => $oldPassword,
     ]);
-    if ($registration[0] !== 201 || !isset($registration[1]['user']['id'], $registration[1]['refreshToken'])) {
+    if ($registration[0] !== 201 || !isset($registration[1]['user']['id'], $registration[1]['accessToken'])
+        || array_key_exists('refreshToken', $registration[1]) || !is_string($refreshCookie)
+    ) {
         throw new RuntimeException('Test account registration did not return the expected session.');
     }
+    $preResetCookie = $refreshCookie;
     $userId = (int) $registration[1]['user']['id'];
     resetCheck('test account registered as contributor', ($registration[1]['user']['role'] ?? null) === 'user');
 
@@ -217,10 +270,13 @@ try {
         'token' => $secondToken, 'password' => $newPassword,
     ])[0] === 410);
     resetCheck('old password no longer works', resetApi($baseUrl, '/api/auth/login', ['email' => $email, 'password' => $oldPassword])[0] === 401);
-    resetCheck('new password works', resetApi($baseUrl, '/api/auth/login', ['email' => $email, 'password' => $newPassword])[0] === 200);
-    resetCheck('pre-reset refresh token is revoked', resetApi($baseUrl, '/api/auth/refresh', [
-        'refreshToken' => $registration[1]['refreshToken'],
-    ])[0] === 401);
+    $newPasswordLogin = resetApi($baseUrl, '/api/auth/login', ['email' => $email, 'password' => $newPassword]);
+    resetCheck('new password works', $newPasswordLogin[0] === 200 && !array_key_exists('refreshToken', $newPasswordLogin[1]));
+    $postResetCookie = $refreshCookie;
+    resetCheck('new password login issued a private refresh cookie', is_string($postResetCookie));
+    resetCheck('pre-reset refresh cookie is revoked', resetApi(
+        $baseUrl, '/api/auth/refresh', null, $preResetCookie
+    )[0] === 401);
 
     $thirdRequest = resetApi($baseUrl, '/api/auth/password-reset/request', ['email' => $email]);
     resetCheck('per-account request limit keeps the same public response', $thirdRequest === $knownResponse);
