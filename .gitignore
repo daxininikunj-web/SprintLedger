@@ -1,0 +1,56 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Local PHP configuration and installed PHP dependencies
+/php.ini
+vendor/
+
+# Private password-reset email messages and local outboxes
+*.eml
+mail-outbox/
+MailOutbox/
+.local-mail-outbox/
+.private-mail-outbox/
+
+# Local databases and generated exports/backups. Keep canonical schema and
+# migration .sql files tracked.
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+*.dump
+*.sql.gz
+*.bak
+*.backup
+*.old
+*.sql.backup
+*.sql.old
+*_dump.sql
+*_backup.sql
+*_export.sql
+/database/dumps/
+/database/backups/
+/database/exports/
+
+# Temporary files and editor/operating-system artifacts
+*.tmp
+*.temp
+*.swp
+*.swo
+*.orig
+*.rej
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+
+# npm is the active JavaScript package manager for this project
+/bun.lock
